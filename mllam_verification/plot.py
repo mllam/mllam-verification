@@ -4,7 +4,9 @@ from datetime import datetime
 from typing import Annotated, Callable, Literal, Optional
 
 import matplotlib.pyplot as plt
+import scores.plotdata as scc_plotdata
 import xarray as xr
+from loguru import logger
 from pydantic import BeforeValidator, validate_call
 
 import mllam_verification.operations.statistics as mlverif_stats
@@ -230,6 +232,69 @@ def plot_single_metric_timeseries(  # noqa: C901
             ha="right",
         )
 
+    return axes
+
+
+@validate_call(config={"arbitrary_types_allowed": True})
+def plot_rank_histogram(
+    da_reference: xr.DataArray,
+    da_prediction: xr.DataArray,
+    ensemble_member_dim: str = "ensemble_member",
+    axes: Optional[plt.Axes] = None,
+    xarray_plot_kwargs: Optional[dict] = None,
+) -> plt.Axes:
+    """Plot a rank histogram (Talagrand diagram) for ensemble evaluation.
+
+    A rank histogram shows the distribution of the rank of each
+    observation within the sorted ensemble. A flat histogram indicates
+    a well-calibrated ensemble. A U-shaped histogram indicates
+    underdispersion. An arch-shaped histogram indicates overdispersion.
+
+    Args:
+        da_reference: Reference (observation) data array.
+        da_prediction: Ensemble forecast data array. Must contain
+            `ensemble_member_dim` as a dimension.
+        ensemble_member_dim: Name of the ensemble member dimension
+            in `da_prediction`. Defaults to ``"ensemble_member"``.
+        axes: Matplotlib axes to plot on. If None, a new figure
+            and axes are created.
+        xarray_plot_kwargs: Additional keyword arguments forwarded
+            to the xarray `.plot.bar()` call.
+
+    Returns:
+        Matplotlib axes with the rank histogram plotted.
+
+    Example:
+        >>> fig, ax = plt.subplots()
+        >>> plot_rank_histogram(
+        ...     da_reference,
+        ...     da_ensemble_prediction,
+        ...     ensemble_member_dim="ensemble_member",
+        ...     axes=ax,
+        ... )
+    """
+    if axes is None:
+        _, axes = plt.subplots()
+
+    if xarray_plot_kwargs is None:
+        xarray_plot_kwargs = {}
+
+    da_ranks = scc_plotdata.rank_histogram(
+        fcst=da_prediction,
+        obs=da_reference,
+        ens_member_dim=ensemble_member_dim,
+    )
+
+    da_ranks.to_series().plot.bar(ax=axes, **xarray_plot_kwargs)
+    axes.set_xlabel("Rank")
+    axes.set_ylabel("Relative frequency")
+    axes.axhline(
+        y=1.0 / (da_prediction.sizes[ensemble_member_dim] + 1),
+        color="red",
+        linestyle="--",
+        label="Perfect calibration",
+    )
+    axes.legend()
     return axes
 
 
@@ -540,5 +605,101 @@ def plot_single_metric_hovmoller(  # noqa: C901
             rotation=45,
             ha="right",
         )
+
+    return axes
+
+
+def plot_fss_scale(
+    da_reference: xr.DataArray,
+    da_prediction: xr.DataArray,
+    threshold: float,
+    window_sizes: list[int],
+    spatial_dims: list[str] = ["x", "y"],
+    axes: Optional[plt.Axes] = None,
+    hue: str = "datasource",
+    **stats_op_kwargs,
+) -> plt.Axes:
+    """Plot Fractions Skill Score (FSS) across multiple spatial scales.
+
+    Computes the FSS for a given threshold across a list of window
+    sizes and plots the resulting score vs. scale curve. A horizontal
+    line at FSS = 0.5 is added to indicate the standard threshold for
+    a "useful" forecast.
+
+    Args:
+        da_reference: Reference dataset/dataarray containing observations.
+        da_prediction: Forecast dataset/dataarray.
+        threshold: The threshold to define binary events.
+        window_sizes: List of odd integers defining the neighborhood sizes.
+        spatial_dims: Names of the spatial dimensions (e.g. ["x", "y"]).
+        axes: Pre-existing matplotlib axes. If None, creates a new figure.
+        hue: Dimension to use for coloring multiple lines (e.g. "datasource").
+        **stats_op_kwargs: Additional arguments passed to fractions_skill_score
+            (like `groupby`).
+
+    Returns:
+        The matplotlib axes containing the plot.
+    """
+    if axes is None:
+        _, axes = plt.subplots(figsize=(8, 6))
+
+    # Calculate FSS for each window size
+    fss_values: list[xr.DataArray] = []
+    for w in window_sizes:
+        if w % 2 == 0:
+            raise ValueError(f"window_sizes must be odd integers, got {w}")
+
+        ds_fss = mlverif_stats.fractions_skill_score(
+            da_reference,
+            da_prediction,
+            threshold=threshold,
+            window_size=w,
+            spatial_dims=spatial_dims,
+            **stats_op_kwargs,
+        )
+        assert isinstance(ds_fss, xr.DataArray)
+        # Assign window size coordinate for concatenation
+        ds_fss = ds_fss.assign_coords(window_size=w)
+        fss_values.append(ds_fss)
+
+    # Combine into a single DataArray
+    da_fss_scale = xr.concat(fss_values, dim="window_size")
+    assert isinstance(da_fss_scale, xr.DataArray)
+
+    # Plot
+    if hue in da_fss_scale.dims or hue in da_fss_scale.coords:
+        for hue_val in da_fss_scale[hue].values:
+            da_sub = da_fss_scale.sel({hue: hue_val})
+            axes.plot(
+                da_sub["window_size"],
+                da_sub.values,
+                marker="o",
+                label=str(hue_val),
+            )
+        axes.legend(title=hue)
+    else:
+        logger.info(
+            f"hue value '{hue}' not found in DataArray dimensions or coordinates. "
+            "Plotting a single line."
+        )
+        axes.plot(
+            da_fss_scale["window_size"],
+            da_fss_scale.values,
+            marker="o",
+            color="blue",
+        )
+
+    # Standard FSS plot formatting
+    axes.axhline(y=0.5, color="k", linestyle="--", alpha=0.7, label="Useful (0.5)")
+    axes.set_ylim(0, 1.05)
+    axes.set_xlabel("Neighborhood Size (grid points)")
+    axes.set_ylabel("Fractions Skill Score")
+    axes.set_title(f"FSS vs Scale (Threshold: {threshold})")
+    axes.grid(True, linestyle=":", alpha=0.6)
+
+    # Avoid duplicate labels in legend if axhline was drawn after hue loop
+    handles, labels = axes.get_legend_handles_labels()
+    by_label = dict(zip(labels, handles))
+    axes.legend(by_label.values(), by_label.keys())
 
     return axes
