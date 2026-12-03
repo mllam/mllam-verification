@@ -149,7 +149,8 @@ def rmse(
         groupby=groupby,
         stats_op_kwargs=stats_op_kwargs,
     )
-    ds_rmse.name = ds_prediction.name
+    if isinstance(ds_rmse, xr.DataArray) and isinstance(ds_prediction, xr.DataArray):
+        ds_rmse.name = ds_prediction.name
 
     # Get difference in dimensions betwee input datasets and ds_rmse.
     # Input dataset are assumed to have the same dimensions.
@@ -207,6 +208,52 @@ def mae(
     return ds_mae
 
 
+def bias(
+    ds_prediction: xr.Dataset | xr.DataArray,
+    ds_reference: xr.Dataset | xr.DataArray,
+    groupby: Optional[str] = None,
+    **stats_op_kwargs,
+) -> xr.Dataset | xr.DataArray:
+    """Compute the mean error (bias) across specified dimensions.
+
+    The bias is the mean of the prediction minus the reference, so a
+    positive value indicates that the prediction overestimates the
+    reference on average.
+
+    Args:
+        ds_prediction (xr.Dataset | xr.DataArray): Prediction dataset
+        ds_reference (xr.Dataset | xr.DataArray): Reference dataset
+        groupby (str, optional): Index to group over, by default None
+        stats_op_kwargs: Keyword arguments passed to
+            ``scores.continuous.additive_bias``, e.g. ``reduce_dims``
+    Returns:
+        xr.Dataset | xr.DataArray: Dataset with the mean error computed
+    """
+    # scores.continuous.additive_bias expects (fcst, obs), so the
+    # prediction is passed first here, unlike in rmse and mae where the
+    # statistic is symmetric in its two inputs
+    ds_bias = compute_pipeline_statistic(
+        datasets=[ds_prediction, ds_reference],
+        stats_op=scc_cont.additive_bias,
+        groupby=groupby,
+        stats_op_kwargs=stats_op_kwargs,
+    )
+
+    # Get difference in dimensions between input datasets and ds_bias.
+    # Input dataset are assumed to have the same dimensions.
+    reduce_dims = list(set(ds_reference.dims) - set(ds_bias.dims))
+    new_cell_methods = [",".join(reduce_dims) + ": mean_error"]
+
+    # Update cell_methods attributes
+    if isinstance(ds_bias, xr.DataArray):
+        update_cell_methods(ds_bias, new_cell_methods)
+    elif isinstance(ds_bias, xr.Dataset):
+        for _, da_var in ds_bias.items():
+            update_cell_methods(da_var, new_cell_methods)
+
+    return ds_bias
+
+
 def mean(ds: xr.Dataset | xr.DataArray, **stats_op_kwargs) -> xr.Dataset | xr.DataArray:
     """Compute the mean across specified dimensions.
 
@@ -243,14 +290,18 @@ def difference(
     ds_reference: xr.Dataset | xr.DataArray,
     groupby: Optional[str] = None,
 ) -> xr.Dataset | xr.DataArray:
-    """Compute the root mean squared error across grid_index for all variables.
+    """Compute the pointwise difference between reference and prediction.
+
+    The difference is computed as the reference minus the prediction, so a
+    negative value indicates that the prediction overestimates the
+    reference.
 
     Args:
         ds_prediction (xr.Dataset | xr.DataArray): Prediction dataset
         ds_reference (xr.Dataset | xr.DataArray): Reference dataset
-        reduce_dims (List[str]): Dimensions to reduce over
+        groupby (str, optional): Index to group over, by default None
     Returns:
-        xr.Dataset | xr.DataArray: Dataset with the computed statistical variables
+        xr.Dataset | xr.DataArray: Dataset with the difference computed
     """
     ds_difference = ds_reference - ds_prediction
     diff_dims = ["x", "y"]
